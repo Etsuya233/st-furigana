@@ -14,6 +14,21 @@ const defaultSettings = Object.freeze({
     detectionMode: 'smart', // 'smart' (skip likely-Chinese) or 'global' (annotate all CJK)
     displayMode: 'furigana', // 'furigana' (ruby) or 'okurigana' (bracket)
     rubyFontSize: 75,        // percentage (50-100)
+    inclusionMode: 'all',        // 'all' (no restriction) or 'brackets' (only inside specified brackets)
+    inclusionBrackets: {
+        fullwidthParens: false,  // （）
+        halfwidthParens: false,  // ()
+        squareBrackets: false,   // 【】
+        cornerBrackets: false,   // 「」
+    },
+    customInclusions: '',        // user-defined pairs, e.g. "《》,〈〉"
+    exclusionBrackets: {
+        fullwidthParens: true,   // （）
+        halfwidthParens: true,   // ()
+        squareBrackets: false,   // 【】
+        cornerBrackets: false,   // 「」
+    },
+    customExclusions: '',        // user-defined pairs, e.g. "《》,〈〉"
 });
 
 let kuroshiroInstance = null;
@@ -127,6 +142,122 @@ function shouldAnnotateText(textNode, settings) {
     return KANA_REGEX.test(contextText);
 }
 
+// ─── Exclusion Bracket Helpers ─────────────────────────────────────
+
+const BUILTIN_BRACKETS = {
+    fullwidthParens: { open: '\uff08', close: '\uff09' },
+    halfwidthParens: { open: '(', close: ')' },
+    squareBrackets:  { open: '\u3010', close: '\u3011' },
+    cornerBrackets:  { open: '\u300c', close: '\u300d' },
+};
+
+/**
+ * Build the list of active exclusion bracket pairs from settings.
+ */
+function getExclusionPairs(settings) {
+    const pairs = [];
+    // Built-in pairs
+    for (const [key, pair] of Object.entries(BUILTIN_BRACKETS)) {
+        if (settings.exclusionBrackets && settings.exclusionBrackets[key]) {
+            pairs.push(pair);
+        }
+    }
+    // Custom pairs — format: "《》,〈〉" (every 2-char group is open+close)
+    const custom = (settings.customExclusions || '').trim();
+    if (custom) {
+        for (const token of custom.split(',')) {
+            const t = token.trim();
+            if (t.length === 2) {
+                pairs.push({ open: t[0], close: t[1] });
+            }
+        }
+    }
+    return pairs;
+}
+
+/**
+ * Build the list of active inclusion bracket pairs from settings.
+ */
+function getInclusionPairs(settings) {
+    const pairs = [];
+    for (const [key, pair] of Object.entries(BUILTIN_BRACKETS)) {
+        if (settings.inclusionBrackets && settings.inclusionBrackets[key]) {
+            pairs.push(pair);
+        }
+    }
+    const custom = (settings.customInclusions || '').trim();
+    if (custom) {
+        for (const token of custom.split(',')) {
+            const t = token.trim();
+            if (t.length === 2) {
+                pairs.push({ open: t[0], close: t[1] });
+            }
+        }
+    }
+    return pairs;
+}
+
+/**
+ * Split text into segments by bracket pairs.
+ * Each segment: { text: string, insideBracket: boolean }
+ */
+function splitByBrackets(text, pairs) {
+    if (!pairs.length) return [{ text, insideBracket: false }];
+
+    // Build a regex that matches any open or close bracket
+    const escaped = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const parts = [];
+    for (const p of pairs) {
+        parts.push(escaped(p.open), escaped(p.close));
+    }
+    const splitRegex = new RegExp(`(${parts.join('|')})`);
+    const tokens = text.split(splitRegex);
+
+    // Build open→close map for quick lookup
+    const openToClose = new Map();
+    const closeSet = new Set();
+    for (const p of pairs) {
+        openToClose.set(p.open, p.close);
+        closeSet.add(p.close);
+    }
+
+    const segments = [];
+    let depth = 0;
+    let expectedClose = null;
+    let buffer = '';
+    let bufferInside = false;
+
+    for (const token of tokens) {
+        if (openToClose.has(token) && depth === 0) {
+            // Flush outside buffer
+            if (buffer) segments.push({ text: buffer, insideBracket: false });
+            buffer = token;
+            bufferInside = true;
+            expectedClose = openToClose.get(token);
+            depth = 1;
+        } else if (depth > 0 && token === expectedClose) {
+            buffer += token;
+            depth--;
+            if (depth === 0) {
+                segments.push({ text: buffer, insideBracket: true });
+                buffer = '';
+                bufferInside = false;
+                expectedClose = null;
+            }
+        } else if (depth > 0 && openToClose.has(token) && openToClose.get(token) === expectedClose) {
+            // Nested same-type bracket
+            buffer += token;
+            depth++;
+        } else {
+            buffer += token;
+        }
+    }
+    // Flush remaining
+    if (buffer) segments.push({ text: buffer, insideBracket: bufferInside && depth > 0 });
+
+    return segments;
+}
+
 async function annotateElement(messageElement) {
     // Accept either a .mes block (finds .mes_text inside) or a .mes_text element directly
     let mesText;
@@ -171,16 +302,60 @@ async function annotateNode(node, kuroshiro, settings) {
             if (!shouldAnnotateText(child, settings)) continue;
 
             const mode = settings.displayMode; // 'furigana' or 'okurigana'
-            try {
-                const annotated = await kuroshiro.convert(text, {
-                    mode: mode,
-                    to: 'hiragana',
-                });
 
-                // Only replace if annotation actually produced different output
-                if (annotated !== text) {
+            // Escape helper
+            const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+            const isSmart = settings.detectionMode === 'smart';
+
+            // Step 1: Inclusion — if mode is 'brackets', only text inside inclusion brackets is a candidate
+            const inclusionPairs = (isSmart && settings.inclusionMode === 'brackets')
+                ? getInclusionPairs(settings) : [];
+            const inclusionSegments = inclusionPairs.length
+                ? splitByBrackets(text, inclusionPairs)
+                : [{ text, insideBracket: true }]; // 'all' mode: everything is included
+
+            // Step 2: Exclusion — within included segments, skip bracket content without kana
+            const exclusionPairs = isSmart ? getExclusionPairs(settings) : [];
+
+            try {
+                let resultHtml = '';
+                let changed = false;
+
+                for (const incSeg of inclusionSegments) {
+                    // Outside inclusion brackets → pass through without annotation
+                    if (inclusionPairs.length && !incSeg.insideBracket) {
+                        resultHtml += esc(incSeg.text);
+                        continue;
+                    }
+
+                    // Inside inclusion (or 'all' mode) → apply exclusion splitting
+                    const exclSegments = splitByBrackets(incSeg.text, exclusionPairs);
+
+                    for (const seg of exclSegments) {
+                        // Inside exclusion bracket + no kana → skip (likely Chinese)
+                        if (seg.insideBracket && !KANA_REGEX.test(seg.text)) {
+                            resultHtml += esc(seg.text);
+                            changed = true;
+                            continue;
+                        }
+                        // Otherwise annotate normally
+                        const annotated = await kuroshiro.convert(seg.text, {
+                            mode: mode,
+                            to: 'hiragana',
+                        });
+                        resultHtml += annotated;
+                        if (annotated !== seg.text) changed = true;
+                    }
+                }
+
+                // Also mark as changed if inclusion filtered out some segments
+                if (inclusionPairs.length) changed = true;
+
+                if (changed) {
                     const span = document.createElement('span');
-                    span.innerHTML = annotated;
+                    span.classList.add('furigana-wrapper');
+                    span.innerHTML = resultHtml;
                     child.parentNode.replaceChild(span, child);
                 }
             } catch (error) {
@@ -245,11 +420,16 @@ function stripAnnotations(container) {
 
     // Unwrap annotation <span> wrappers (created by annotateNode) — merge their
     // text back into the parent so re-annotation gets clean sentence context.
-    container.querySelectorAll('[data-furigana="done"]').forEach(el => {
+    container.querySelectorAll('.furigana-wrapper').forEach(el => {
         while (el.firstChild) {
             el.parentNode.insertBefore(el.firstChild, el);
         }
         el.remove();
+    });
+
+    // Clean data-furigana attribute from structural elements (p, q, etc.)
+    container.querySelectorAll('[data-furigana]').forEach(el => {
+        delete el.dataset.furigana;
     });
 
     // Normalise adjacent text nodes that were split by the unwrapping
@@ -341,6 +521,79 @@ function buildSettingsHtml() {
                 </label>
             </div>
 
+            <div class="furigana-inclusion-group" id="furigana-inclusion-group"
+                style="${settings.detectionMode === 'smart' ? '' : 'display:none;'}">
+                <small>Inclusion Scope (標記範囲):</small>
+                <label>
+                    <input type="radio" name="furigana-inclusion-mode" value="all"
+                        ${settings.inclusionMode === 'all' ? 'checked' : ''} />
+                    <span>All (全部)</span>
+                </label>
+                <label>
+                    <input type="radio" name="furigana-inclusion-mode" value="brackets"
+                        ${settings.inclusionMode === 'brackets' ? 'checked' : ''} />
+                    <span>Brackets only (括弧内のみ)</span>
+                </label>
+                <div class="furigana-inclusion-brackets" id="furigana-inclusion-brackets"
+                    style="${settings.inclusionMode === 'brackets' ? '' : 'display:none;'}padding-left:12px;">
+                    <label>
+                        <input type="checkbox" id="furigana-incl-fullwidth"
+                            ${settings.inclusionBrackets.fullwidthParens ? 'checked' : ''} />
+                        <span>（）</span>
+                    </label>
+                    <label>
+                        <input type="checkbox" id="furigana-incl-halfwidth"
+                            ${settings.inclusionBrackets.halfwidthParens ? 'checked' : ''} />
+                        <span>()</span>
+                    </label>
+                    <label>
+                        <input type="checkbox" id="furigana-incl-square"
+                            ${settings.inclusionBrackets.squareBrackets ? 'checked' : ''} />
+                        <span>【】</span>
+                    </label>
+                    <label>
+                        <input type="checkbox" id="furigana-incl-corner"
+                            ${settings.inclusionBrackets.cornerBrackets ? 'checked' : ''} />
+                        <span>「」</span>
+                    </label>
+                    <div style="margin-top: 4px;">
+                        <small>Custom pairs (自定義):</small>
+                        <input type="text" id="furigana-custom-inclusions" class="text_pole"
+                            placeholder="《》,〈〉" value="${settings.customInclusions || ''}" />
+                    </div>
+                </div>
+            </div>
+
+            <div class="furigana-exclusion-group" id="furigana-exclusion-group"
+                style="${settings.detectionMode === 'smart' ? '' : 'display:none;'}">
+                <small>Exclusion Brackets (括弧除外):</small>
+                <label>
+                    <input type="checkbox" id="furigana-excl-fullwidth"
+                        ${settings.exclusionBrackets.fullwidthParens ? 'checked' : ''} />
+                    <span>（）</span>
+                </label>
+                <label>
+                    <input type="checkbox" id="furigana-excl-halfwidth"
+                        ${settings.exclusionBrackets.halfwidthParens ? 'checked' : ''} />
+                    <span>()</span>
+                </label>
+                <label>
+                    <input type="checkbox" id="furigana-excl-square"
+                        ${settings.exclusionBrackets.squareBrackets ? 'checked' : ''} />
+                    <span>【】</span>
+                </label>
+                <label>
+                    <input type="checkbox" id="furigana-excl-corner"
+                        ${settings.exclusionBrackets.cornerBrackets ? 'checked' : ''} />
+                    <span>「」</span>
+                </label>
+                <div style="margin-top: 4px;">
+                    <small>Custom pairs (自定義):</small>
+                    <input type="text" id="furigana-custom-exclusions" class="text_pole"
+                        placeholder="《》,〈〉" value="${settings.customExclusions || ''}" />
+                </div>
+            </div>
+
             <div class="furigana-mode-group">
                 <small>Display Mode:</small>
                 <label>
@@ -396,11 +649,88 @@ function bindSettingsEvents() {
         settings.detectionMode = $(this).val();
         saveSettings();
 
+        // Show/hide inclusion & exclusion bracket sections
+        if (settings.detectionMode === 'smart') {
+            $('#furigana-inclusion-group').show();
+            $('#furigana-exclusion-group').show();
+        } else {
+            $('#furigana-inclusion-group').hide();
+            $('#furigana-exclusion-group').hide();
+        }
+
         // Clear existing and re-annotate
         clearAllAnnotations();
         if (settings.autoAnnotate) {
             annotateAllMessages();
         }
+    });
+
+    // Inclusion mode radio
+    $('input[name="furigana-inclusion-mode"]').on('change', function () {
+        const settings = getSettings();
+        settings.inclusionMode = $(this).val();
+        saveSettings();
+
+        if (settings.inclusionMode === 'brackets') {
+            $('#furigana-inclusion-brackets').show();
+        } else {
+            $('#furigana-inclusion-brackets').hide();
+        }
+
+        clearAllAnnotations();
+        if (settings.autoAnnotate) annotateAllMessages();
+    });
+
+    // Inclusion bracket checkboxes
+    const inclBracketMap = {
+        'furigana-incl-fullwidth': 'fullwidthParens',
+        'furigana-incl-halfwidth': 'halfwidthParens',
+        'furigana-incl-square': 'squareBrackets',
+        'furigana-incl-corner': 'cornerBrackets',
+    };
+    for (const [id, key] of Object.entries(inclBracketMap)) {
+        $(`#${id}`).on('change', function () {
+            const settings = getSettings();
+            settings.inclusionBrackets[key] = $(this).prop('checked');
+            saveSettings();
+            clearAllAnnotations();
+            if (settings.autoAnnotate) annotateAllMessages();
+        });
+    }
+
+    // Custom inclusions text input
+    $('#furigana-custom-inclusions').on('change', function () {
+        const settings = getSettings();
+        settings.customInclusions = $(this).val();
+        saveSettings();
+        clearAllAnnotations();
+        if (settings.autoAnnotate) annotateAllMessages();
+    });
+
+    // Exclusion bracket checkboxes
+    const exclBracketMap = {
+        'furigana-excl-fullwidth': 'fullwidthParens',
+        'furigana-excl-halfwidth': 'halfwidthParens',
+        'furigana-excl-square': 'squareBrackets',
+        'furigana-excl-corner': 'cornerBrackets',
+    };
+    for (const [id, key] of Object.entries(exclBracketMap)) {
+        $(`#${id}`).on('change', function () {
+            const settings = getSettings();
+            settings.exclusionBrackets[key] = $(this).prop('checked');
+            saveSettings();
+            clearAllAnnotations();
+            if (settings.autoAnnotate) annotateAllMessages();
+        });
+    }
+
+    // Custom exclusions text input
+    $('#furigana-custom-exclusions').on('change', function () {
+        const settings = getSettings();
+        settings.customExclusions = $(this).val();
+        saveSettings();
+        clearAllAnnotations();
+        if (settings.autoAnnotate) annotateAllMessages();
     });
 
     // Display mode radio

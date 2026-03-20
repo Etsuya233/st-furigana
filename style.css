@@ -1,0 +1,73 @@
+/* ===== Furigana Extension Styles ===== */
+
+/* --- Ruby annotation styling --- */
+.mes_text ruby {
+    ruby-align: center;
+}
+
+.mes_text ruby rt {
+    font-size: var(--furigana-rt-size, 75%);
+    color: var(--SmartThemeQuoteColor, #aaa);
+    font-weight: normal;
+    user-select: none;
+}
+
+.mes_text ruby rp {
+    display: none;
+}
+
+/* --- Bracket mode styling --- */
+.furigana-bracket-reading {
+    font-size: var(--furigana-rt-size, 75%);
+    color: var(--SmartThemeQuoteColor, #aaa);
+}
+
+/* --- Settings panel --- */
+#furigana-settings .inline-drawer-toggle {
+    cursor: pointer;
+}
+
+#furigana-settings .inline-drawer-content {
+    padding: 10px 0;
+}
+
+#furigana-settings label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+#furigana-settings .furigana-mode-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 8px 0;
+}
+
+#furigana-settings .furigana-slider-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0;
+}
+
+#furigana-settings .furigana-slider-group input[type="range"] {
+    flex: 1;
+}
+
+#furigana-settings .furigana-slider-value {
+    min-width: 36px;
+    text-align: right;
+}
+
+/* --- Per-message annotation button --- */
+.furigana-annotate-btn {
+    cursor: pointer;
+    opacity: 0.7;
+    transition: opacity 0.15s;
+}
+
+.furigana-annotate-btn:hover {
+    opacity: 1;
+}

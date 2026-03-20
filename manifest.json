@@ -7,6 +7,6 @@
     "css": "style.css",
     "author": "Etsuya",
     "version": "1.0.0",
-    "homePage": "https://github.com/Etsuya/st-hrgn",
+    "homePage": "https://github.com/Etsuya233/st-furigana",
     "description": "Automatically annotates Japanese kanji with furigana (hiragana readings) using ruby text. Supports smart Japanese detection, per-message toggle, and customizable display modes."
 }

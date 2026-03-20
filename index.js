@@ -2,7 +2,7 @@
 // Automatically annotates kanji in AI messages with hiragana readings.
 
 const MODULE_NAME = 'st-furigana';
-const extensionFolderPath = `scripts/extensions/third-party/st-hrgn`;
+const extensionFolderPath = `scripts/extensions/third-party/st-furigana`;
 
 const KANJI_REGEX = /[\u4E00-\u9FFF]/;
 const KANA_REGEX = /[\u3040-\u309F\u30A0-\u30FF]/;
